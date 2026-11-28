@@ -1,6 +1,6 @@
 FROM debian:12.6-slim
 
-ARG version="v0.17.10"
+ARG version="v0.17.12"
 
 
 RUN     apt-get update && \
