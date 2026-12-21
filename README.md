@@ -48,9 +48,12 @@ All the scripts under `scripts/` are also available as subcommands of a single `
 ./scripts/nimblenode rebalance run -f bfx-lnd0 -t kraken -a 1m    # execute the circular rebalance
 ./scripts/nimblenode rebalance plan -c kraken -o 50%   # rank every circular rebalance that brings kraken to 50% outbound
 ./scripts/nimblenode rebalance plan -c bfx-lnd0 -i 5m -s 1m -p 500   # reach 5M inbound, steps of max 1M, max 500 ppm
+./scripts/nimblenode rebalance plan -c kraken -o 50% -s 500k -p 1500 -x   # same as plan, then execute it (asks for confirmation)
 ```
 
 `rebalance plan` takes a channel and the outbound (`-o`) or inbound (`-i`) you want on it, in sats or as % of capacity. It queries one route for every other active channel (as source when you want more outbound, as destination when you want more inbound), estimates the fee including the last hop, ranks the candidates by ppm and prints a greedy plan with the exact `rebalance run` commands to execute. Nothing is paid: run `rebalance test` before each step, since routes share liquidity and fees change. Options: `-p` fee cap in ppm (default 1000), `-m` minimum amount per candidate (default 10k), `-s` max amount per single rebalance, `-k PCT` keep at least PCT% of capacity on the drained side of the counterpart channels.
+
+With `-x` the plan is executed after one confirmation (`-y` skips it). Before every step the balances are re-read and route and fee re-estimated; a counterpart that has no route anymore, costs more than `-p` or fails a payment is dropped and the next one in the ranking is used. Execution stops when the target is reached, when no usable counterpart is left, after `-n` failed payments (default 3), or if a payment is still in flight 60 seconds after its timeout (`-T`, default 120 s). A summary with real fees and the final balance is printed; exit code 0 if the target was reached, 4 otherwise.
 
 To use it as a plain `nimblenode` command, symlink it into your `PATH` (run from the repo root):
 

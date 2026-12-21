@@ -12,7 +12,8 @@
 #   run   -f FROM -t TO -a AMT    execute the rebalance and report the outcome
 #   plan  -c CHAN -o|-i TARGET    evaluate every circular rebalance that brings CHAN
 #                                 to the target outbound (-o) or inbound (-i),
-#                                 rank them by fee and suggest a plan (no payment sent)
+#                                 rank them by fee and suggest a plan (no payment sent;
+#                                 with -x the plan is executed step by step)
 #
 # FROM/TO: numeric scid, chan_id, peer pubkey or alias (partial match allowed).
 # AMT: sats; k/m suffixes accepted (e.g. 500k, 3m).
@@ -41,6 +42,7 @@ Usage:
   $0 test -f FROM -t TO -a AMOUNT [-p PPM | -F SATS]
   $0 run  -f FROM -t TO -a AMOUNT [-p PPM | -F SATS] [-T SECONDS] [-y]
   $0 plan -c CHAN (-o TARGET | -i TARGET) [-p PPM] [-m MIN] [-s MAX] [-k PCT]
+             [-x [-y] [-n MAXFAIL] [-T SECONDS]]
 
   -f FROM      source channel (scid, chan_id, peer pubkey or alias)
   -t TO        destination channel
@@ -61,6 +63,12 @@ plan mode:
   -s MAX       max amount per single rebalance (default: no limit)
   -k PCT       leave at least PCT% of capacity on the side drained in the
                counterpart channels (default 0)
+  -x           execute the plan: before every step balances are re-read and
+               route/fee re-estimated; a counterpart that has no route, costs
+               more than -p or fails a payment is dropped for the next one
+  -y           with -x, do not ask for confirmation
+  -n MAXFAIL   with -x, stop after MAXFAIL failed payments (default 3)
+  -T SECONDS   with -x, timeout of each payment (default $TIMEOUT_DEFAULT)
 EOF
     exit 2
 }
@@ -295,43 +303,65 @@ cmd_test_or_run() {
     execute "$from" "$to" "$amt" "$fee_limit" "$tmo"
 }
 
-execute() { # $1=FROM json, $2=TO json, $3=amt, $4=fee_limit, $5=timeout
+# Pay one circular rebalance. Sets PAY_HASH, PAY_STATE (invoice state),
+# PAY_FEE (sats paid, as printed by lncli), PAY_STATUS, PAY_REASON, PAY_OUT.
+# Returns 0 only if the invoice is SETTLED.
+pay_rebalance() { # $1=FROM json, $2=TO json, $3=amt, $4=fee_limit, $5=timeout
     local from="$1" to="$2" amt="$3" limit="$4" tmo="$5"
-    local from_scid to_scid peer inv pr hash out state
+    local from_scid to_scid peer inv pr
     from_scid=$(jq -r .scid <<<"$from"); to_scid=$(jq -r .scid <<<"$to")
     peer=$(jq -r .pubkey <<<"$to")
 
     inv=$(lncli addinvoice --amt "$amt" --memo "nn-rebalance $from_scid->$to_scid")
-    pr=$(jq -r .payment_request <<<"$inv"); hash=$(jq -r .r_hash <<<"$inv")
+    pr=$(jq -r .payment_request <<<"$inv"); PAY_HASH=$(jq -r .r_hash <<<"$inv")
     [[ -n "$pr" && "$pr" != null ]] || die "invoice creation failed"
-    log "Invoice created (hash $hash), sending payment..."
+    log "Invoice created (hash $PAY_HASH), sending payment..."
 
-    out=$(lncli payinvoice --pay_req "$pr" --outgoing_chan_id "$from_scid" \
+    PAY_OUT=$(lncli payinvoice --pay_req "$pr" --outgoing_chan_id "$from_scid" \
         --last_hop "$peer" --allow_self_payment --fee_limit "$limit" \
         --timeout "${tmo}s" --force 2>&1 | tr '\r' '\n') || true
 
     # Success is decided by the invoice state, not by parsing the progress output
-    state=$(lncli lookupinvoice "$hash" 2>/dev/null | jq -r '.state // "UNKNOWN"') || state=UNKNOWN
-    local fee_paid status reason
-    fee_paid=$(grep -oE 'Amount \+ fee: *[0-9]+ \+ [0-9.]+' <<<"$out" | tail -1 | awk '{print $NF}') || true
-    status=$(grep -E 'Payment status:' <<<"$out" | tail -1 | sed 's/^ *//') || true
-    reason=$(grep -iE 'failure reason' <<<"$out" | tail -1) || true
+    PAY_STATE=$(lncli lookupinvoice "$PAY_HASH" 2>/dev/null | jq -r '.state // "UNKNOWN"') || PAY_STATE=UNKNOWN
+    PAY_FEE=$(grep -oE 'Amount \+ fee: *[0-9]+ \+ [0-9.]+' <<<"$PAY_OUT" | tail -1 | awk '{print $NF}') || true
+    PAY_STATUS=$(grep -E 'Payment status:' <<<"$PAY_OUT" | tail -1 | sed 's/^ *//') || true
+    PAY_REASON=$(grep -iE 'failure reason' <<<"$PAY_OUT" | tail -1) || true
+    [[ "$PAY_STATE" == "SETTLED" ]]
+}
+
+# Fee of the last payment rounded up to whole sats ("?" if unknown)
+fee_sats() {
+    [[ -n "${PAY_FEE:-}" ]] || { echo "?"; return; }
+    fmt "$(awk -v f="$PAY_FEE" 'BEGIN { printf "%d", (f == int(f)) ? f : int(f) + 1 }')"
+}
+
+# Status of our outgoing payment for a hash (SUCCEEDED, FAILED, IN_FLIGHT, UNKNOWN)
+payment_status() {
+    lncli listpayments --include_incomplete --max_payments 50 2>/dev/null |
+        jq -r --arg h "$1" '[.payments[] | select(.payment_hash == $h) | .status][0] // "UNKNOWN"' ||
+        echo UNKNOWN
+}
+
+execute() { # $1=FROM json, $2=TO json, $3=amt, $4=fee_limit, $5=timeout
+    local from="$1" to="$2" amt="$3" limit="$4" tmo="$5" from_scid to_scid ok=0
+    from_scid=$(jq -r .scid <<<"$from"); to_scid=$(jq -r .scid <<<"$to")
+    pay_rebalance "$from" "$to" "$amt" "$limit" "$tmo" || ok=$?
 
     local after fa ta
     after=$(channels_json)
     fa=$(jq -r --arg s "$from_scid" '.[] | select(.scid==$s) | .local' <<<"$after")
     ta=$(jq -r --arg s "$to_scid" '.[] | select(.scid==$s) | .local' <<<"$after")
 
-    if [[ "$state" == "SETTLED" ]]; then
-        log "RESULT: SUCCESS — moved $(fmt "$amt") sats, fee ${fee_paid:-?} sats"
+    if (( ok == 0 )); then
+        log "RESULT: SUCCESS — moved $(fmt "$amt") sats, fee $(fee_sats) sats"
         log "FROM $from_scid: local $(fmt "$(jq -r .local <<<"$from")") -> $(fmt "$fa")"
         log "TO   $to_scid: local $(fmt "$(jq -r .local <<<"$to")") -> $(fmt "$ta")"
         exit 0
     fi
-    log "RESULT: FAILED — no funds moved (invoice $state)"
-    [[ -n "$status" ]] && log "$status"
-    [[ -n "$reason" ]] && log "$reason"
-    log "lncli output (last lines):"; tail -5 <<<"$out" >&2
+    log "RESULT: FAILED — no funds moved (invoice $PAY_STATE)"
+    [[ -n "$PAY_STATUS" ]] && log "$PAY_STATUS"
+    [[ -n "$PAY_REASON" ]] && log "$PAY_REASON"
+    log "lncli output (last lines):"; tail -5 <<<"$PAY_OUT" >&2
     exit 4
 }
 
@@ -367,10 +397,122 @@ plan_step() { # name reps amount fee from to ppm -> one plan line
         "$(cli_prefix)" "$5" "$6" "$3" "$7" "$( (( $2 == 1 )) || echo "   # repeat $2 times")"
 }
 
+# Room on the counterpart side, with the current balances (uses role, keep, ppm)
+cand_room() { # $1=counterpart json
+    local cap side res floor
+    IFS=$'\t' read -r cap < <(jq -r '.cap' <<<"$1")
+    floor=$(( cap * keep / 100 ))
+    if [[ $role == to ]]; then   # counterpart is the FROM: spends local, fees included
+        IFS=$'\t' read -r side res < <(jq -r '[.local,.local_reserve]|@tsv' <<<"$1")
+        minus_fee $(( side - $(max "$res" "$floor") )) "$ppm"
+    else                         # counterpart is the TO: absorbs on its inbound
+        IFS=$'\t' read -r side res < <(jq -r '[.remote,.remote_reserve]|@tsv' <<<"$1")
+        echo $(( side - $(max "$res" "$floor") ))
+    fi
+}
+
+# Room on CHAN itself (uses role, ppm)
+chan_room() { # $1=CHAN json
+    local loc rem lres rres
+    IFS=$'\t' read -r loc rem lres rres < <(jq -r '[.local,.remote,.local_reserve,.remote_reserve]|@tsv' <<<"$1")
+    if [[ $role == to ]]; then echo $(( rem - rres )); else minus_fee $(( loc - lres )) "$ppm"; fi
+}
+
+# Sats still to move to reach the target, in the plan direction (uses role, what, target)
+chan_need() { # $1=CHAN json
+    local loc rem d
+    IFS=$'\t' read -r loc rem < <(jq -r '[.local,.remote]|@tsv' <<<"$1")
+    if [[ $what == outbound ]]; then d=$(( target - loc )); else d=$(( rem - target )); fi
+    if [[ $role == to ]]; then echo "$d"; else echo $(( -d )); fi
+}
+
+# Execute the ranked candidates (output of plan), re-checking everything before each step
+exec_plan() { # $1=sorted results
+    local line r_amt r_cscid r_name now chan cand need take limit from to fee_i
+    local moved=0 fees=0 ok_steps=0 failures=0 step=0 reached=0 stop=0 pst w
+    local loc0 rem0
+    IFS=$'\t' read -r loc0 rem0 < <(jq -r '[.local,.remote]|@tsv' <<<"$c")
+    log ""
+    log "=== Executing plan (max $maxfail failed payments, timeout ${tmo}s each) ==="
+    while IFS= read -r line; do
+        IFS=$'\t' read -r _ r_amt _ _ _ _ r_cscid r_name _ _ <<<"$line"
+        while :; do
+            now=$(channels_json)
+            chan=$(jq -c --arg s "$scid" '.[] | select(.scid == $s)' <<<"$now")
+            cand=$(jq -c --arg s "$r_cscid" '.[] | select(.scid == $s)' <<<"$now")
+            [[ -n "$chan" ]] || { log "ERROR: channel $scid disappeared, stopping"; stop=1; break 2; }
+            need=$(chan_need "$chan")
+            (( need >= min_amt )) || { reached=1; break 2; }
+            [[ -n "$cand" ]] && jq -e '.active' <<<"$cand" >/dev/null || { log "  $r_name: channel gone or offline, next"; break; }
+            jq -e '.active' <<<"$chan" >/dev/null || { log "ERROR: channel $scid went offline, stopping"; stop=1; break 2; }
+
+            take=$(min "$need" "$(chan_room "$chan")")
+            take=$(min "$take" "$(cand_room "$cand")")
+            take=$(min "$take" "$r_amt")
+            (( take >= min_amt )) || { log "  $r_name: no more usable liquidity, next"; break; }
+            limit=$(( (take * ppm + 999999) / 1000000 )); (( limit >= 1 )) || limit=1
+            if [[ $role == to ]]; then from=$cand; to=$chan; else from=$chan; to=$cand; fi
+
+            ROUTE_ERR=""; EST_FEE_SAT=0; ROUTE_DESC=""; ROUTE_HOPS=0
+            if ! estimate "$from" "$to" "$take" "$limit"; then
+                log "  $r_name: no route anymore within ${ppm} ppm, next"; break
+            fi
+            if (( EST_FEE_SAT > limit )); then
+                log "  $r_name: fee now $(fmt "$EST_FEE_SAT") > cap $(fmt "$limit"), next"; break
+            fi
+
+            step=$((step + 1))
+            log ""
+            log "[step $step] $r_name: $(fmt "$take") sats, estimated fee $(fmt "$EST_FEE_SAT") ($(( EST_FEE_SAT * 1000000 / take )) ppm)"
+            log "  $ROUTE_DESC"
+            if ! pay_rebalance "$from" "$to" "$take" "$limit" "$tmo"; then
+                # never start a new payment while this one may still be in flight
+                pst=$(payment_status "$PAY_HASH"); w=0
+                while [[ "$pst" == IN_FLIGHT ]] && (( w < 60 )); do
+                    sleep 5; w=$((w + 5)); pst=$(payment_status "$PAY_HASH")
+                done
+                PAY_STATE=$(lncli lookupinvoice "$PAY_HASH" 2>/dev/null | jq -r '.state // "UNKNOWN"') || PAY_STATE=UNKNOWN
+                if [[ "$PAY_STATE" != SETTLED ]]; then
+                    failures=$((failures + 1))
+                    log "  FAILED (${PAY_STATUS:-invoice $PAY_STATE}) — failure $failures/$maxfail"
+                    if [[ "$pst" == IN_FLIGHT ]]; then
+                        log "ERROR: payment $PAY_HASH still in flight after 60s, stopping: check it before going on"
+                        stop=1; break 2
+                    fi
+                    (( failures < maxfail )) || { log "Too many failed payments, stopping."; stop=1; break 2; }
+                    break
+                fi
+                log "  settled late"
+            fi
+            fee_i=$(awk -v f="${PAY_FEE:-0}" 'BEGIN { printf "%d", (f == int(f)) ? f : int(f) + 1 }')
+            moved=$((moved + take)); fees=$((fees + fee_i)); ok_steps=$((ok_steps + 1))
+            log "  OK — fee $(fmt "$fee_i") sats"
+        done
+    done <<<"$1"
+
+    local loc1 rem1 left
+    now=$(channels_json)
+    chan=$(jq -c --arg s "$scid" '.[] | select(.scid == $s)' <<<"$now")
+    IFS=$'\t' read -r loc1 rem1 < <(jq -r '[.local,.remote]|@tsv' <<<"$chan")
+    left=$(chan_need "$chan")
+    echo
+    echo "=== Execution summary ==="
+    echo "Rebalances: $ok_steps ok, $failures failed"
+    echo "Moved:      $(fmt "$moved") sats, fees $(fmt "$fees") sats$( (( moved > 0 )) && echo " ($(( fees * 1000000 / moved )) ppm)")"
+    echo "$name: local $(fmt "$loc0") -> $(fmt "$loc1"), remote $(fmt "$rem0") -> $(fmt "$rem1")"
+    if (( reached )) || (( left < min_amt )); then
+        echo "RESULT: target reached ($what $(fmt "$target"), within $(fmt "$min_amt") sats)"
+        exit 0
+    fi
+    echo "RESULT: target NOT reached, $(fmt "$(max "$left" 0)") sats still to move$( (( stop )) || echo " (no more usable candidates within ${ppm} ppm)")"
+    exit 4
+}
+
 cmd_plan() {
     local sel="" want_in="" want_out="" ppm="$FEE_PPM_DEFAULT" min_in="10k" max_in="" keep=0 opt
+    local do_exec=0 yes=0 maxfail=3 tmo="$TIMEOUT_DEFAULT"
     OPTIND=1
-    while getopts "c:i:o:p:m:s:k:h" opt; do
+    while getopts "c:i:o:p:m:s:k:xyn:T:h" opt; do
         case "$opt" in
             c) sel="$OPTARG" ;;
             i) want_in="$OPTARG" ;;
@@ -379,6 +521,10 @@ cmd_plan() {
             m) min_in="$OPTARG" ;;
             s) max_in="$OPTARG" ;;
             k) keep="$OPTARG" ;;
+            x) do_exec=1 ;;
+            y) yes=1 ;;
+            n) maxfail="$OPTARG" ;;
+            T) tmo="$OPTARG" ;;
             *) usage ;;
         esac
     done
@@ -387,6 +533,11 @@ cmd_plan() {
         die "give exactly one of -o (outbound target) or -i (inbound target)"
     [[ "$ppm" =~ ^[0-9]+$ ]] || die "-p must be an integer"
     [[ "$keep" =~ ^[0-9]+$ ]] && (( keep < 100 )) || die "-k must be an integer percentage below 100"
+    [[ "$maxfail" =~ ^[0-9]+$ ]] && (( maxfail >= 1 )) || die "-n must be a positive integer"
+    [[ "$tmo" =~ ^[0-9]+$ ]] || die "-T must be an integer"
+    if (( do_exec && ! yes )); then
+        [[ -t 0 ]] || die "-x asks for confirmation but stdin is not a terminal: add -y"
+    fi
 
     local min_amt max_amt=0
     min_amt=$(parse_amount "$min_in")
@@ -461,18 +612,8 @@ cmd_plan() {
         if [[ $role == from ]] && (( $(jq --arg p "$(jq -r .pubkey <<<"$cand")" '[.[] | select(.pubkey == $p)] | length' <<<"$all") > 1 )); then
             cname+=" *"; multi=1
         fi
-        floor=$(( ccap * keep / 100 ))
-        if [[ $role == to ]]; then
-            # counterpart is the FROM: spends its local (amount + fee)
-            IFS=$'\t' read -r cside cres < <(jq -r '[.local,.local_reserve]|@tsv' <<<"$cand")
-            croom=$(minus_fee $(( cside - $(max "$cres" "$floor") )) "$ppm")
-            from=$cand; to=$c
-        else
-            # counterpart is the TO: absorbs on its inbound
-            IFS=$'\t' read -r cside cres < <(jq -r '[.remote,.remote_reserve]|@tsv' <<<"$cand")
-            croom=$(( cside - $(max "$cres" "$floor") ))
-            from=$c; to=$cand
-        fi
+        croom=$(cand_room "$cand")
+        if [[ $role == to ]]; then from=$cand; to=$c; else from=$c; to=$cand; fi
         full=$(min "$want" "$croom")                   # total this channel can move
         amt=$full
         (( max_amt == 0 )) || amt=$(min "$amt" "$max_amt")
@@ -576,9 +717,17 @@ cmd_plan() {
         echo "* the peer has more than one channel with us: the payment may come back"
         echo "  on any of them (last_hop selects the peer, not the channel)."
     fi
+    if (( do_exec )); then
+        if (( ! yes )); then
+            echo
+            read -r -p "Execute this plan (up to $(fmt "$want") sats, max ${ppm} ppm per step)? [y/N] " ans
+            [[ "$ans" =~ ^[yY]$ ]] || { log "Aborted, nothing was paid."; exit 1; }
+        fi
+        exec_plan "$sorted"
+    fi
     echo
     echo "Estimates only: routes share liquidity and fee policies change, so run"
-    echo "'$(cli_prefix) test ...' right before each step. Nothing was paid."
+    echo "'$(cli_prefix) test ...' right before each step, or use -x. Nothing was paid."
 }
 
 main() {
