@@ -187,9 +187,11 @@ estimate() { # $1=FROM json, $2=TO json, $3=amt, $4=fee_limit
     last_msat=$(last_hop_fee_msat "$to_scid" "$peer" "$amt")
     deliver_to_peer=$(( amt + (last_msat + 999) / 1000 ))
 
-    # Route us -> TO peer leaving via the FROM channel; the last hop (peer -> us) is added separately
+    # Route us -> TO peer leaving via the FROM channel; the last hop (peer -> us) is added separately.
+    # --use_mc: apply mission control (recent failures) like payinvoice does, otherwise
+    # queryroutes reports routes that the real payment will never try.
     q=$(lncli queryroutes --dest "$peer" --amt "$deliver_to_peer" \
-        --outgoing_chan_id "$from_scid" --fee_limit "$limit" 2>&1) || true
+        --outgoing_chan_id "$from_scid" --fee_limit "$limit" --use_mc 2>&1) || true
     if ! jq -e '.routes[0]' <<<"$q" >/dev/null 2>&1; then
         ROUTE_ERR=$(printf '%s' "$q" | head -c 200)
         return 1
@@ -354,12 +356,15 @@ max() { if (( $1 > $2 )); then echo "$1"; else echo "$2"; fi; }
 # Largest amount whose amount + fee cap (ppm) fits in $1 sats
 minus_fee() { echo $(( $1 * 1000000 / (1000000 + $2) )); }
 
+# Prefix of the suggested commands: none inside the interactive nimblenode shell
+cli_prefix() { [[ -n "${NN_REPL:-}" ]] && echo "rebalance" || echo "nimblenode rebalance"; }
+
 plan_step() { # name reps amount fee from to ppm -> one plan line
     local times=""
     (( $2 == 1 )) || times="$2 x "
-    printf '%s  %s%s sats (~%s sats fee%s)\n   nimblenode rebalance run -f %s -t %s -a %s -p %s%s' \
+    printf '%s  %s%s sats (~%s sats fee%s)\n   %s run -f %s -t %s -a %s -p %s%s' \
         "$1" "$times" "$(fmt "$3")" "$(fmt "$4")" "$( (( $2 == 1 )) || echo " each")" \
-        "$5" "$6" "$3" "$7" "$( (( $2 == 1 )) || echo "   # repeat $2 times")"
+        "$(cli_prefix)" "$5" "$6" "$3" "$7" "$( (( $2 == 1 )) || echo "   # repeat $2 times")"
 }
 
 cmd_plan() {
@@ -573,7 +578,7 @@ cmd_plan() {
     fi
     echo
     echo "Estimates only: routes share liquidity and fee policies change, so run"
-    echo "'nimblenode rebalance test ...' right before each step. Nothing was paid."
+    echo "'$(cli_prefix) test ...' right before each step. Nothing was paid."
 }
 
 main() {

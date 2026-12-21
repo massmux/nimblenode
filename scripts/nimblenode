@@ -77,6 +77,9 @@ run_command() {
 }
 
 repl() {
+    # Tell sub-commands they run inside the interactive shell (e.g. rebalance
+    # plan prints its suggested commands without the "nimblenode" prefix)
+    export NN_REPL=1
     usage
     echo
     echo "Interactive mode. Type a command (e.g. 'bos balance'), 'help', or 'exit'."
