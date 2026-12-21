@@ -10,6 +10,9 @@
 #   list                          list channels with their liquidity
 #   test  -f FROM -t TO -a AMT    estimate cost and verify the path (no payment sent)
 #   run   -f FROM -t TO -a AMT    execute the rebalance and report the outcome
+#   plan  -c CHAN -o|-i TARGET    evaluate every circular rebalance that brings CHAN
+#                                 to the target outbound (-o) or inbound (-i),
+#                                 rank them by fee and suggest a plan (no payment sent)
 #
 # FROM/TO: numeric scid, chan_id, peer pubkey or alias (partial match allowed).
 # AMT: sats; k/m suffixes accepted (e.g. 500k, 3m).
@@ -37,6 +40,7 @@ Usage:
   $0 list
   $0 test -f FROM -t TO -a AMOUNT [-p PPM | -F SATS]
   $0 run  -f FROM -t TO -a AMOUNT [-p PPM | -F SATS] [-T SECONDS] [-y]
+  $0 plan -c CHAN (-o TARGET | -i TARGET) [-p PPM] [-m MIN] [-s MAX] [-k PCT]
 
   -f FROM      source channel (scid, chan_id, peer pubkey or alias)
   -t TO        destination channel
@@ -45,11 +49,23 @@ Usage:
   -F SATS      absolute fee cap in sats (alternative to -p)
   -T SECONDS   payment timeout (default $TIMEOUT_DEFAULT)
   -y           do not ask for confirmation in run mode
+
+plan mode:
+  -c CHAN      channel to bring to the target
+  -o TARGET    wanted outbound (local balance) on CHAN
+  -i TARGET    wanted inbound (remote balance) on CHAN
+               TARGET in sats (k/m suffixes) or as % of capacity (e.g. 50%);
+               liquidity is moved into or out of CHAN as needed
+  -p PPM       skip rebalances costing more than PPM (default $FEE_PPM_DEFAULT)
+  -m MIN       ignore counterpart channels that can move less than MIN (default 10k)
+  -s MAX       max amount per single rebalance (default: no limit)
+  -k PCT       leave at least PCT% of capacity on the side drained in the
+               counterpart channels (default 0)
 EOF
     exit 2
 }
 
-lncli() { "${LNCLI[@]}" "$@"; }
+lncli() { "${LNCLI[@]}" "$@" </dev/null; }
 
 check_prereq() {
     command -v jq >/dev/null || die "jq not found"
@@ -125,6 +141,17 @@ node_alias() { # pubkey -> alias
     lncli getnodeinfo "$pk" 2>/dev/null | jq -r --arg pk "$pk" '.node.alias // $pk[0:16]' || echo "${pk:0:16}"
 }
 
+# Cached alias lookup, result in ALIAS (no subshell, so the cache persists)
+declare -A ALIAS_CACHE=()
+alias_cached() {
+    local pk="$1"
+    if [[ -z "${ALIAS_CACHE[$pk]+x}" ]]; then
+        ALIAS_CACHE[$pk]=$(node_alias "$pk")
+        [[ -n "${ALIAS_CACHE[$pk]}" ]] || ALIAS_CACHE[$pk]="${pk:0:16}"
+    fi
+    ALIAS="${ALIAS_CACHE[$pk]}"
+}
+
 # Fee (msat) the TO peer charges to forward AMT sats to us over the TO channel
 last_hop_fee_msat() {
     local scid="$1" peer="$2" amt="$3"
@@ -173,7 +200,7 @@ estimate() { # $1=FROM json, $2=TO json, $3=amt, $4=fee_limit
     EST_FEE_SAT=$(( (route_msat + last_msat + 999) / 1000 ))
 
     local desc="self" pk
-    while read -r pk; do desc+=" -> $(node_alias "$pk")"; done < <(jq -r '.routes[0].hops[].pub_key' <<<"$q")
+    while read -r pk; do alias_cached "$pk"; desc+=" -> $ALIAS"; done < <(jq -r '.routes[0].hops[].pub_key' <<<"$q")
     ROUTE_DESC="$desc -> self"
     ROUTE_HOPS=$(jq -r '.routes[0].hops | length' <<<"$q")
 }
@@ -306,16 +333,260 @@ execute() { # $1=FROM json, $2=TO json, $3=amt, $4=fee_limit, $5=timeout
     exit 4
 }
 
+# ---------------------------------------------------------------------------
+# plan: find the circular rebalances that bring a channel to a target
+# ---------------------------------------------------------------------------
+
+parse_target() { # $1=value (sats, k/m, or N%), $2=capacity -> sats
+    local v="$1" cap="$2"
+    if [[ "$v" =~ ^([0-9]+)%$ ]]; then
+        (( BASH_REMATCH[1] <= 100 )) || die "percentage above 100: $v"
+        echo $(( cap * BASH_REMATCH[1] / 100 ))
+    elif [[ "$v" == 0 ]]; then
+        echo 0
+    else
+        parse_amount "$v"
+    fi
+}
+
+min() { if (( $1 < $2 )); then echo "$1"; else echo "$2"; fi; }
+max() { if (( $1 > $2 )); then echo "$1"; else echo "$2"; fi; }
+# Largest amount whose amount + fee cap (ppm) fits in $1 sats
+minus_fee() { echo $(( $1 * 1000000 / (1000000 + $2) )); }
+
+plan_step() { # name reps amount fee from to ppm -> one plan line
+    local times=""
+    (( $2 == 1 )) || times="$2 x "
+    printf '%s  %s%s sats (~%s sats fee%s)\n   nimblenode rebalance run -f %s -t %s -a %s -p %s%s' \
+        "$1" "$times" "$(fmt "$3")" "$(fmt "$4")" "$( (( $2 == 1 )) || echo " each")" \
+        "$5" "$6" "$3" "$7" "$( (( $2 == 1 )) || echo "   # repeat $2 times")"
+}
+
+cmd_plan() {
+    local sel="" want_in="" want_out="" ppm="$FEE_PPM_DEFAULT" min_in="10k" max_in="" keep=0 opt
+    OPTIND=1
+    while getopts "c:i:o:p:m:s:k:h" opt; do
+        case "$opt" in
+            c) sel="$OPTARG" ;;
+            i) want_in="$OPTARG" ;;
+            o) want_out="$OPTARG" ;;
+            p) ppm="$OPTARG" ;;
+            m) min_in="$OPTARG" ;;
+            s) max_in="$OPTARG" ;;
+            k) keep="$OPTARG" ;;
+            *) usage ;;
+        esac
+    done
+    [[ -n "$sel" ]] || usage
+    [[ -n "$want_in" && -z "$want_out" ]] || [[ -z "$want_in" && -n "$want_out" ]] ||
+        die "give exactly one of -o (outbound target) or -i (inbound target)"
+    [[ "$ppm" =~ ^[0-9]+$ ]] || die "-p must be an integer"
+    [[ "$keep" =~ ^[0-9]+$ ]] && (( keep < 100 )) || die "-k must be an integer percentage below 100"
+
+    local min_amt max_amt=0
+    min_amt=$(parse_amount "$min_in")
+    [[ -z "$max_in" ]] || max_amt=$(parse_amount "$max_in")
+
+    local all c scid peer name cap loc rem lres rres
+    all=$(channels_json)
+    c=$(resolve_channel "$sel" "$all")
+    IFS=$'\t' read -r scid peer cap loc rem lres rres < <(
+        jq -r '[.scid,.pubkey,.cap,.local,.remote,.local_reserve,.remote_reserve]|@tsv' <<<"$c")
+    name=$(jq -r 'if .alias == "" then .pubkey[0:16] else .alias end' <<<"$c")
+    jq -e '.active' <<<"$c" >/dev/null || die "channel $scid ($name) is offline"
+
+    # Seed the alias cache with our peers
+    local pk al
+    while IFS=$'\t' read -r pk al; do [[ -n "$al" ]] && ALIAS_CACHE[$pk]="$al"; done < <(
+        jq -r '.[] | [.pubkey, .alias] | @tsv' <<<"$all")
+
+    # The target fixes a balance; the direction follows from the current state.
+    # role "to": CHAN must gain local (it is the TO of each rebalance)
+    # role "from": CHAN must lose local (it is the FROM of each rebalance)
+    local role target delta room what now gain
+    if [[ -n "$want_out" ]]; then
+        what=outbound; now=$loc
+        target=$(parse_target "$want_out" "$cap")
+        delta=$(( target - loc ))                      # > 0: CHAN needs more local
+    else
+        what=inbound; now=$rem
+        target=$(parse_target "$want_in" "$cap")
+        delta=$(( rem - target ))                      # > 0: CHAN needs less inbound = more local
+    fi
+    if (( delta > 0 )); then
+        role=to
+        room=$(( rem - rres ))                         # inbound CHAN can absorb
+        gain="outbound +$(fmt "$delta") / inbound -$(fmt "$delta")"
+    else
+        role=from; delta=$(( -delta ))
+        room=$(minus_fee $(( loc - lres )) "$ppm")     # outbound CHAN can spend, fees included
+        gain="outbound -$(fmt "$delta") / inbound +$(fmt "$delta")"
+    fi
+
+    log "Channel: $scid  $name"
+    log "Now:     local $(fmt "$loc")  remote $(fmt "$rem")  capacity $(fmt "$cap")"
+    log "Target:  $what $(fmt "$target")  (now $(fmt "$now"))"
+    if (( delta == 0 )); then
+        log "RESULT: $what is already at target, nothing to do"
+        exit 0
+    fi
+    log "Needed:  $gain"
+    local want=$delta
+    if (( room < want )); then
+        log "WARNING: the channel can only move $(fmt "$(max "$room" 0)") of the $(fmt "$delta") needed (reserve/fees)"
+        want=$room
+    fi
+    (( want >= min_amt )) || { log "RESULT: amount to move $(fmt "$(max "$want" 0)") below minimum $(fmt "$min_amt")"; exit 3; }
+    log "To move: $(fmt "$want") sats  (fee cap ${ppm} ppm)"
+
+    # Candidates: active channels with a different peer (last_hop cannot tell
+    # apart two channels with the same peer)
+    local cands n
+    cands=$(jq -c --arg s "$scid" --arg p "$peer" '[.[] | select(.scid != $s and .pubkey != $p and .active)]' <<<"$all")
+    n=$(jq length <<<"$cands")
+    (( n > 0 )) || { log "RESULT: no other active channel to rebalance with"; exit 3; }
+    log "Evaluating $n counterpart channels (one route query each)..."
+    log ""
+
+    local results="" skipped="" multi=0 full cand cscid cname ccap cside cres floor croom amt limit from to i=0
+    while read -r cand; do
+        i=$((i + 1))
+        IFS=$'\t' read -r cscid ccap < <(jq -r '[.scid,.cap]|@tsv' <<<"$cand")
+        cname=$(jq -r 'if .alias == "" then .pubkey[0:16] else .alias end' <<<"$cand")
+        if [[ $role == from ]] && (( $(jq --arg p "$(jq -r .pubkey <<<"$cand")" '[.[] | select(.pubkey == $p)] | length' <<<"$all") > 1 )); then
+            cname+=" *"; multi=1
+        fi
+        floor=$(( ccap * keep / 100 ))
+        if [[ $role == to ]]; then
+            # counterpart is the FROM: spends its local (amount + fee)
+            IFS=$'\t' read -r cside cres < <(jq -r '[.local,.local_reserve]|@tsv' <<<"$cand")
+            croom=$(minus_fee $(( cside - $(max "$cres" "$floor") )) "$ppm")
+            from=$cand; to=$c
+        else
+            # counterpart is the TO: absorbs on its inbound
+            IFS=$'\t' read -r cside cres < <(jq -r '[.remote,.remote_reserve]|@tsv' <<<"$cand")
+            croom=$(( cside - $(max "$cres" "$floor") ))
+            from=$c; to=$cand
+        fi
+        full=$(min "$want" "$croom")                   # total this channel can move
+        amt=$full
+        (( max_amt == 0 )) || amt=$(min "$amt" "$max_amt")
+        printf '  [%d/%d] %-28s ' "$i" "$n" "${cname:0:28}" >&2
+        if (( amt < min_amt )); then
+            log "skip: only $(fmt "$(max "$amt" 0)") movable"
+            skipped+="$cscid"$'\t'"$cname"$'\t'"only $(fmt "$(max "$amt" 0)") movable"$'\n'
+            continue
+        fi
+        limit=$(( (amt * ppm + 999999) / 1000000 )); (( limit >= 1 )) || limit=1
+        ROUTE_ERR=""; EST_FEE_SAT=0; ROUTE_DESC=""; ROUTE_HOPS=0
+        if ! estimate "$from" "$to" "$amt" "$limit"; then
+            log "no route for $(fmt "$amt") within cap"
+            skipped+="$cscid"$'\t'"$cname"$'\t'"no route for $(fmt "$amt") within ${ppm} ppm"$'\n'
+            continue
+        fi
+        if (( EST_FEE_SAT > limit )); then
+            log "too expensive ($(( EST_FEE_SAT * 1000000 / amt )) ppm)"
+            skipped+="$cscid"$'\t'"$cname"$'\t'"fee $(fmt "$EST_FEE_SAT") > cap $(fmt "$limit")"$'\n'
+            continue
+        fi
+        log "$(fmt "$amt") for $(fmt "$EST_FEE_SAT") sats ($(( EST_FEE_SAT * 1000000 / amt )) ppm)"
+        # ppm, amount, fee, hops, from_scid, to_scid, counterpart scid, name, route, total movable
+        results+="$(( EST_FEE_SAT * 1000000 / amt ))"$'\t'"$amt"$'\t'"$EST_FEE_SAT"$'\t'"$ROUTE_HOPS"$'\t'
+        results+="$(jq -r .scid <<<"$from")"$'\t'"$(jq -r .scid <<<"$to")"$'\t'"$cscid"$'\t'"$cname"$'\t'"$ROUTE_DESC"$'\t'"$full"$'\n'
+    done < <(jq -c '.[]' <<<"$cands")
+
+    local fmt_awk='function f(n,  s) { s = sprintf("%d", n); while (s ~ /[0-9]{4}/) sub(/[0-9]{3}($|\.)/, ".&", s); return s }'
+    echo
+    if [[ -z "$results" ]]; then
+        echo "No feasible circular rebalance for $name within ${ppm} ppm."
+        [[ -z "$skipped" ]] || { echo; echo "Discarded:"; printf '%s' "$skipped" | awk -F'\t' '{printf "  %-20s %-28s %s\n", $1, substr($2,1,28), $3}'; }
+        exit 3
+    fi
+
+    local sorted
+    sorted=$(printf '%s' "$results" | sort -t$'\t' -k1,1n -k2,2nr)
+    echo "Circular rebalances for $name ($(fmt "$want") sats $( [[ $role == to ]] && echo "into" || echo "out of") the channel), cheapest first:"
+    echo
+    printf '%s\n' "$sorted" | awk -F'\t' -v role="$role" "$fmt_awk"'
+        BEGIN { printf "%-3s %-20s %-28s %12s %8s %6s %12s %4s  %s\n", "#", (role=="to" ? "FROM" : "TO"), "PEER", "AMOUNT", "FEE", "PPM", "MAX TOTAL", "HOPS", "ROUTE" }
+        { printf "%-3d %-20s %-28s %12s %8s %6d %12s %4d  %s\n", NR, $7, substr($8,1,28), f($2), f($3), $1, f($10), $4, $9 }'
+
+    if [[ -n "$skipped" ]]; then
+        echo
+        echo "Discarded:"
+        printf '%s' "$skipped" | awk -F'\t' '{printf "    %-20s %-28s %s\n", $1, substr($2,1,28), $3}'
+    fi
+
+    # Greedy plan: cheapest first until the amount is covered; with -s a
+    # channel is used for several steps of at most MAX each
+    local remaining=$want total_fee=0 steps=0 line r_ppm r_amt r_fee r_from r_to r_cscid r_name r_full
+    local avail take take_fee reps last_take last_fee f_json t_json
+    local -a cmds=()
+    while IFS= read -r line && (( remaining > 0 )); do
+        IFS=$'\t' read -r r_ppm r_amt r_fee _ r_from r_to r_cscid r_name _ r_full <<<"$line"
+        avail=$(min "$r_full" "$remaining")
+        reps=0; last_take=0; last_fee=0
+        while (( avail > 0 )); do
+            take=$(min "$r_amt" "$avail")
+            (( take >= min_amt || take == remaining )) || break
+            if (( take == r_amt )); then
+                take_fee=$r_fee
+            elif (( take == last_take )); then
+                take_fee=$last_fee
+            else
+                # re-estimate the smaller amount (base fees do not scale)
+                f_json=$(jq -c --arg s "$r_from" '.[] | select(.scid == $s)' <<<"$all")
+                t_json=$(jq -c --arg s "$r_to" '.[] | select(.scid == $s)' <<<"$all")
+                ROUTE_ERR=""; EST_FEE_SAT=0
+                if estimate "$f_json" "$t_json" "$take" "$(( (take * ppm + 999999) / 1000000 ))"; then
+                    take_fee=$EST_FEE_SAT
+                else
+                    take_fee=$(( (r_fee * take + r_amt - 1) / r_amt ))
+                fi
+            fi
+            if (( take == last_take )); then
+                reps=$(( reps + 1 ))
+            else
+                # flush the previous group of identical steps
+                (( reps == 0 )) || cmds+=("$(plan_step "$r_name" "$reps" "$last_take" "$last_fee" "$r_from" "$r_to" "$ppm")")
+                reps=1; last_take=$take; last_fee=$take_fee
+            fi
+            remaining=$(( remaining - take )); avail=$(( avail - take ))
+            total_fee=$(( total_fee + take_fee )); steps=$(( steps + 1 ))
+        done
+        (( reps == 0 )) || cmds+=("$(plan_step "$r_name" "$reps" "$last_take" "$last_fee" "$r_from" "$r_to" "$ppm")")
+    done <<<"$sorted"
+
+    echo
+    echo "Suggested plan: $steps rebalance(s), $(fmt $(( want - remaining ))) sats moved, ~$(fmt "$total_fee") sats in fees ($(( total_fee * 1000000 / (want - remaining) )) ppm)"
+    local k
+    for k in "${!cmds[@]}"; do printf '%d. %s\n' $((k + 1)) "${cmds[$k]}"; done
+    if (( remaining > 0 )); then
+        echo
+        echo "NOTE: $(fmt "$remaining") sats of the target are not covered by any route within ${ppm} ppm"
+        echo "      (raise -p, lower -m/-k, or open/lease more liquidity)."
+    fi
+    if (( multi )); then
+        echo
+        echo "* the peer has more than one channel with us: the payment may come back"
+        echo "  on any of them (last_hop selects the peer, not the channel)."
+    fi
+    echo
+    echo "Estimates only: routes share liquidity and fee policies change, so run"
+    echo "'nimblenode rebalance test ...' right before each step. Nothing was paid."
+}
+
 main() {
     [[ $# -ge 1 ]] || usage
     local cmd="$1"; shift
     case "$cmd" in
-        list|test|run) check_prereq ;;
+        list|test|run|plan) check_prereq ;;
         *) usage ;;
     esac
     case "$cmd" in
         list) cmd_list ;;
         test|run) cmd_test_or_run "$cmd" "$@" ;;
+        plan) cmd_plan "$@" ;;
     esac
 }
 

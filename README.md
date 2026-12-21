@@ -46,7 +46,11 @@ All the scripts under `scripts/` are also available as subcommands of a single `
 ./scripts/nimblenode rebalance list   # channels with local/remote liquidity
 ./scripts/nimblenode rebalance test -f bfx-lnd0 -t kraken -a 1m   # estimate cost and check the path (no payment)
 ./scripts/nimblenode rebalance run -f bfx-lnd0 -t kraken -a 1m    # execute the circular rebalance
+./scripts/nimblenode rebalance plan -c kraken -o 50%   # rank every circular rebalance that brings kraken to 50% outbound
+./scripts/nimblenode rebalance plan -c bfx-lnd0 -i 5m -s 1m -p 500   # reach 5M inbound, steps of max 1M, max 500 ppm
 ```
+
+`rebalance plan` takes a channel and the outbound (`-o`) or inbound (`-i`) you want on it, in sats or as % of capacity. It queries one route for every other active channel (as source when you want more outbound, as destination when you want more inbound), estimates the fee including the last hop, ranks the candidates by ppm and prints a greedy plan with the exact `rebalance run` commands to execute. Nothing is paid: run `rebalance test` before each step, since routes share liquidity and fees change. Options: `-p` fee cap in ppm (default 1000), `-m` minimum amount per candidate (default 10k), `-s` max amount per single rebalance, `-k PCT` keep at least PCT% of capacity on the drained side of the counterpart channels.
 
 To use it as a plain `nimblenode` command, symlink it into your `PATH` (run from the repo root):
 
